@@ -8,6 +8,15 @@ Endpoints:
                    lead in leads.jsonl and triggers an outbound Retell call
                    from the market's local number with the seller agent.
   GET  /leads   -> most recent 50 recorded leads (same token check as /offer).
+  POST /call-record -> Retell post-call webhook: upserts the seller
+                   record (records.py; agreement claims are validated
+                   server-side before anything is stored as agreed).
+  POST /lookup  -> seller-record lookup by phone and/or address for the
+                   inbound READ path: {found, prior_call_summary, ...}.
+  POST /inbound-lookup -> Retell call_inbound webhook: answers with the
+                   caller's record as dynamic variables in Retell's
+                   expected {call_inbound: {...}} shape.
+  GET  /records -> all seller records (same token check as /offer).
 
 Run locally:  python3 server.py            (binds 127.0.0.1:8791)
 Public hosting is REQUIRED before Retell can call this (deployment step —
@@ -32,6 +41,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from offer_engine import evaluate
 
+import records as seller_records
+
 TOKEN = os.environ.get("RETELL_WEBHOOK_TOKEN", "")
 
 
@@ -41,8 +52,12 @@ def _env(name, default=""):
 # ---------------------------------------------------------------- lead intake
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-LEADS_FILE = os.path.join(BASE_DIR, "leads.jsonl")
-STATE_FILE = os.path.join(BASE_DIR, "lead_state.json")
+# Durable data lives under LEAD_DATA_DIR when set (Render persistent
+# disk mount in production, per the V8 memory spec) so leads, dedupe
+# state, and seller records survive redeploys; defaults to this dir.
+DATA_DIR = os.environ.get("LEAD_DATA_DIR") or BASE_DIR
+LEADS_FILE = os.path.join(DATA_DIR, "leads.jsonl")
+STATE_FILE = os.path.join(DATA_DIR, "lead_state.json")
 
 RETELL_API_URL = "https://api.retellai.com/v2/create-phone-call"
 SELLER_AGENT_ID = "agent_ca7199553e1038aa58fa6b0c1b"
@@ -175,20 +190,32 @@ def _recent_leads(limit=50):
 
 def _build_retell_payload(record, from_number):
     _arv = _preloaded_arv(record.get("property_address"))
+    dyn = {
+        "seller_name": record.get("name", ""),
+        "property_address": record.get("property_address", ""),
+        "market": record.get("market", ""),
+        "lead_source": "website_form",
+        "arv": str(int(_arv)) if _arv else "",
+        "condition_notes": record.get("condition_notes", ""),
+        "timeline": record.get("timeline", ""),
+        "preference": record.get("preference", ""),
+    }
+    # READ path (V8 memory spec): a returning seller's record rides
+    # into the call so the agent opens from the record, not from zero.
+    try:
+        _rec = seller_records.find_record(
+            address=record.get("property_address"),
+            phone=record.get("phone_normalized"))
+        if _rec and _rec.get("calls") and _rec.get("prior_call_summary"):
+            dyn["prior_call_summary"] = _rec["prior_call_summary"]
+            dyn["returning_seller"] = "yes"
+    except Exception:
+        pass  # memory must never break call placement
     return {
         "from_number": from_number,
         "to_number": record["phone_normalized"],
         "override_agent_id": SELLER_AGENT_ID,
-        "retell_llm_dynamic_variables": {
-            "seller_name": record.get("name", ""),
-            "property_address": record.get("property_address", ""),
-            "market": record.get("market", ""),
-            "lead_source": "website_form",
-            "arv": str(int(_arv)) if _arv else "",
-            "condition_notes": record.get("condition_notes", ""),
-            "timeline": record.get("timeline", ""),
-            "preference": record.get("preference", ""),
-        },
+        "retell_llm_dynamic_variables": dyn,
         "metadata": {"source": "getofferondemand_form",
                      "market": record.get("market", "")},
     }
@@ -273,6 +300,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(401, {"error": "unauthorized"})
                 return
             self._json(200, {"leads": _recent_leads(50)})
+        elif self.path == "/records":
+            if not self._token_ok():
+                self._json(401, {"error": "unauthorized"})
+                return
+            self._json(200, {"records": seller_records.all_records()})
         else:
             self._json(404, {"error": "not found"})
 
@@ -281,8 +313,79 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_offer()
         elif self.path == "/lead":
             self._handle_lead()
+        elif self.path == "/call-record":
+            self._handle_call_record()
+        elif self.path == "/lookup":
+            self._handle_lookup()
+        elif self.path == "/inbound-lookup":
+            self._handle_inbound_lookup()
         else:
             self._json(404, {"error": "not found"})
+
+    def _handle_call_record(self):
+        # Retell post-call webhook -> seller-record WRITE path.
+        if not self._token_ok():
+            self._json(401, {"error": "unauthorized"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            rec = seller_records.apply_call_record(payload)
+            if rec is None:
+                self._json(422, {"ok": False,
+                                 "error": "no address or phone to file under"})
+                return
+            self._json(200, {"ok": True, "record_id": rec["record_id"],
+                             "status": rec.get("status"),
+                             "extraction_mismatch":
+                                 bool(rec.get("extraction_mismatch"))})
+        except Exception as e:
+            self._json(400, {"ok": False, "error": str(e)})
+
+    def _handle_inbound_lookup(self):
+        # Retell call_inbound webhook (READ path): Retell POSTs the
+        # inbound call's numbers before the agent speaks; we answer
+        # with the caller's record as dynamic variables. No token —
+        # Retell's webhook cannot send our header; the response only
+        # ever echoes record data to the agent serving that caller.
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            inbound = payload.get("call_inbound") or payload.get("call") or {}
+            caller = inbound.get("from_number") or ""
+            found = seller_records.lookup(phone=caller)
+            dyn = {}
+            if found.get("found"):
+                dyn = {
+                    "seller_name": found.get("seller_name", ""),
+                    "property_address": found.get("property_address", ""),
+                    "market": found.get("market", ""),
+                    "prior_call_summary":
+                        found.get("prior_call_summary", ""),
+                    "returning_seller":
+                        "yes" if found.get("returning_seller") else "",
+                }
+            self._json(200, {"call_inbound": {
+                "dynamic_variables": dyn,
+                "metadata": {"record_found": bool(found.get("found"))},
+            }})
+        except Exception as e:
+            self._json(400, {"error": str(e)})
+
+    def _handle_lookup(self):
+        # Inbound READ path: record by caller phone and/or address.
+        if not self._token_ok():
+            self._json(401, {"error": "unauthorized"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            payload = json.loads(self.rfile.read(length) or b"{}")
+            args = payload.get("args") or payload.get("arguments") or payload
+            self._json(200, seller_records.lookup(
+                address=args.get("property_address"),
+                phone=args.get("phone") or args.get("seller_phone")))
+        except Exception as e:
+            self._json(400, {"error": str(e)})
 
     def _handle_offer(self):
         if not self._token_ok():
@@ -394,6 +497,17 @@ class Handler(BaseHTTPRequestHandler):
             "preference": str(form.get("preference") or "").strip(),
             "status": "",
         }
+
+        # WRITE path, intake half (V8 memory spec): the seller record
+        # exists from the first touch, status "new".
+        try:
+            seller_records.upsert_intake(
+                name=name, phone=phone, address=address, market=market,
+                lead_source="website_form",
+                condition_notes=record["condition_notes"],
+                timeline=record["timeline"])
+        except Exception:
+            pass  # memory must never break lead intake
 
         state = _load_state()
         today = now.strftime("%Y-%m-%d")
