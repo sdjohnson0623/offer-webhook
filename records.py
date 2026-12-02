@@ -25,7 +25,12 @@ server validates all three:
      figure inside that structure on this call (i.e. a figure
      compute_offer approved — extraction must list what was quoted);
   2. seller_accepted is explicitly true for that figure;
-  3. agreed_structure is a real structure (never "none").
+  3. agreed_structure is a real structure (never "none");
+  4. (V9, section F1) the call TRANSCRIPT proves acceptance: the
+     agent presented that figure, the seller explicitly accepted
+     after the presentation, and no seller turn after the last
+     affirmative defers ("talk to my wife", "get back with you"...).
+     A payload with no transcript can never validate an agreement.
 Any failure: the claimed values are stored as the seller's position
 (seller_floor / stated price), the record keeps its true status, and
 extraction_mismatch is set so the discrepancy shows in review.
@@ -52,6 +57,128 @@ REAL_STRUCTURES = {"cash", "cash_offer", "cash_offer_wholesale",
                    "cash_offer_rental_hold", "rental_hold",
                    "seller_finance", "terms", "payments",
                    "subject_to", "creative", "assign", "assignment"}
+
+# Structures that count as the cash family for F4 opening derivation.
+CASH_FAMILY = {"cash", "cash_offer", "cash_offer_wholesale",
+               "cash_offer_rental_hold", "rental_hold"}
+
+# F5: our own Retell numbers (mirror of server.py's table) — the
+# extraction must never harvest one of these as the seller's callback.
+OUR_NUMBERS = {"3132515320", "9014378022", "2162388346", "5632055400"}
+
+# F2: repair-tier scale for the "moves by more than one step" flag.
+TIER_ORDER = ["none", "cosmetic", "light", "medium", "heavy",
+              "major", "gut"]
+
+# F1: explicit seller acceptance language (spec's list + close kin).
+_AFFIRM = re.compile(
+    r"\b(yes|yeah|yep|i agree|we agree|we'll do it|let's do it|"
+    r"sounds good|that works|works for me|deal|go ahead|send it)\b")
+
+# F1: deferral language — any of it after the last affirmative (or in
+# the same turn) voids the acceptance.
+_DEFER = re.compile(
+    r"(talk to my (wife|husband|spouse|partner)|talk it over|"
+    r"discuss it with|get back (with|to) you|think about it|"
+    r"think it over|need to think|let me check|call you back|"
+    r"i'll let you know|let you know|not today|sleep on it)")
+
+
+def _num_words(n):
+    """Integer to spoken words (0..999999), e.g. 50000 -> 'fifty
+    thousand'. Used to match figures spoken aloud in a transcript."""
+    ones = ["zero", "one", "two", "three", "four", "five", "six",
+            "seven", "eight", "nine", "ten", "eleven", "twelve",
+            "thirteen", "fourteen", "fifteen", "sixteen", "seventeen",
+            "eighteen", "nineteen"]
+    tens = ["", "", "twenty", "thirty", "forty", "fifty", "sixty",
+            "seventy", "eighty", "ninety"]
+
+    def under1000(x):
+        parts = []
+        if x >= 100:
+            parts.append(ones[x // 100] + " hundred")
+            x %= 100
+        if x >= 20:
+            parts.append(tens[x // 10] + ("-" + ones[x % 10]
+                                          if x % 10 else ""))
+        elif x > 0:
+            parts.append(ones[x])
+        return " ".join(parts)
+
+    if n == 0:
+        return "zero"
+    if n >= 1000:
+        hi, lo = divmod(n, 1000)
+        out = under1000(hi) + " thousand"
+        if lo:
+            out += " " + under1000(lo)
+        return out
+    return under1000(n)
+
+
+def _turns(transcript):
+    """Parse a Retell transcript string into (speaker, text) turns.
+    Retell's API transcript uses 'Agent:' / 'User:' line prefixes."""
+    turns = []
+    for line in str(transcript or "").splitlines():
+        m = re.match(r"\s*(Agent|User)\s*:\s*(.*)", line)
+        if m:
+            turns.append((m.group(1).lower(), m.group(2).strip()))
+        elif turns and line.strip():
+            who, text = turns[-1]
+            turns[-1] = (who, text + " " + line.strip())
+    return turns
+
+
+def transcript_check(transcript, price):
+    """F1(b): prove acceptance from the transcript itself. Returns
+    (ok, deferral_phrase). ok is True only when the agent presented
+    the claimed figure before the seller's last affirmative, a seller
+    turn after that presentation carries explicit affirmative
+    language, and no seller turn from that affirmative onward defers."""
+    turns = _turns(transcript)
+    if not turns or price is None:
+        return False, None
+    ip = int(float(price))
+    digit_form = str(ip)
+    word_form = _num_words(ip).replace("-", " ")
+
+    def presents(text):
+        norm = text.lower().replace("$", "").replace(",", "")
+        return digit_form in norm or word_form in norm.replace("-", " ")
+
+    presented_at = next((i for i, (who, text) in enumerate(turns)
+                         if who == "agent" and presents(text)), None)
+    if presented_at is None:
+        # The claimed figure was never even presented — the claim
+        # fails outright; still surface any seller deferral found
+        # anywhere in the call for review.
+        for who, text in turns:
+            if who == "user":
+                m = _DEFER.search(text.lower())
+                if m:
+                    return False, m.group(0)
+        return False, None
+    aff = [i for i, (who, text) in enumerate(turns)
+           if who == "user" and i > presented_at
+           and _AFFIRM.search(text.lower())]
+    if not aff:
+        # No acceptance at all — still surface a deferral for review
+        # when the seller deferred after the figure was presented.
+        for who, text in turns[presented_at:]:
+            if who == "user":
+                m = _DEFER.search(text.lower())
+                if m:
+                    return False, m.group(0)
+        return False, None
+    last = aff[-1]
+    for who, text in turns[last:]:
+        if who == "user":
+            m = _DEFER.search(text.lower())
+            if m:
+                return False, m.group(0)
+    return True, None
 
 
 def _addr_key(address):
@@ -215,23 +342,31 @@ def _presented_pairs(figures):
     return pairs
 
 
-def validate_agreement(ext):
-    """The spec's three checks. Returns (agreed_price, agreed_structure,
-    mismatch) — the values are (None, None, True) when an agreement was
-    claimed but does not validate."""
+def validate_agreement(ext, transcript=None):
+    """The spec's checks — the three extraction checks plus the V9 F1
+    transcript check. Returns (agreed_price, agreed_structure,
+    mismatch, deferral_phrase) — the values are (None, None, True,
+    ...) when an agreement was claimed but does not validate.
+    seller_accepted and figures_presented are CLAIMS throughout: they
+    can support a validation, never carry one."""
     price = _as_float(ext.get("agreed_price"))
     struct = str(ext.get("agreed_structure") or "").strip().lower()
     claimed = price is not None or bool(struct)
     if not claimed:
-        return None, None, False
+        return None, None, False, None
     presented = _presented_pairs(ext.get("figures_presented"))
     check1 = any(p == price and (s == struct or s in REAL_STRUCTURES)
                  for (s, p) in presented)
     check2 = ext.get("seller_accepted") is True
     check3 = struct in REAL_STRUCTURES
-    if check1 and check2 and check3:
-        return price, struct, False
-    return None, None, True
+    # Check 4 (F1): the transcript must prove acceptance. No
+    # transcript -> an agreement claim can never validate.
+    if not transcript:
+        return None, None, True, None
+    t_ok, deferral = transcript_check(transcript, price)
+    if check1 and check2 and check3 and t_ok:
+        return price, struct, False, None
+    return None, None, True, deferral
 
 
 def _compose_summary(rec, call):
@@ -289,6 +424,9 @@ def apply_call_record(payload):
         if existing:
             address = existing.get("property_address", "")
 
+    transcript = (call.get("transcript") or payload.get("transcript")
+                  or "")
+
     rec = find_record(address=address, phone=seller_phone)
     if rec is None:
         rec = upsert_intake(name=ext.get("seller_name", ""),
@@ -298,8 +436,15 @@ def apply_call_record(payload):
         if rec is None:
             return None
 
-    agreed_price, agreed_structure, mismatch = validate_agreement(ext)
+    # F3: a payload with no extraction and no transcript (a
+    # call_started / call_ended stub) appends NO call entry.
+    if not ext and not transcript:
+        return rec
+
+    agreed_price, agreed_structure, mismatch, deferral = \
+        validate_agreement(ext, transcript)
     figures = ext.get("figures_presented")
+    pairs = _presented_pairs(figures)
     opening = None
     terms_test = {}
     if isinstance(figures, list):
@@ -312,23 +457,93 @@ def apply_call_record(payload):
                                   "result": item.get("result"),
                                   "max_price": _as_float(item.get("max_price")),
                                   "constraint": item.get("constraint", "")}
+    if opening is None and isinstance(figures, str):
+        # F4: derive the opening from the parsed string pairs — the
+        # price paired with a cash-family structure, when exactly
+        # one such pair exists.
+        cash_prices = [p for (s, p) in pairs if s in CASH_FAMILY]
+        if len(cash_prices) == 1:
+            opening = cash_prices[0]
+
+    # F2: known-facts guard. Established facts come from prior call
+    # entries; an extraction value that conflicts AND duplicates
+    # another figure in the same extraction (a terms payment, a
+    # countered monthly, a price) is a garble — keep the stored
+    # value on the entry and park the extraction's under claimed_*.
+    prior = rec.get("calls") or []
+    known = {}
+    for field in ("rent", "annual_tax", "repair_tier"):
+        for old in prior:
+            if old.get(field) not in (None, ""):
+                known[field] = old[field]
+    # Every numeric figure anywhere in this extraction, by key — a
+    # "duplicate" for a field means some OTHER field carries the same
+    # number (the field's own key never counts).
+    numeric_by_key = {}
+    for k, v in ext.items():
+        f = _as_float(v)
+        if f is not None:
+            numeric_by_key[k] = f
+    pair_values = {p for (_s, p) in pairs}
+
+    def duplicates_other(field_keys, value):
+        if value in pair_values:
+            return True
+        return any(f == value for k, f in numeric_by_key.items()
+                   if k not in field_keys)
+    new_rent = _as_float(ext.get("monthly_rent", ext.get("rent")))
+    new_tax = _as_float(ext.get("annual_tax", ext.get("tax")))
+    new_tier = str(ext.get("repair_tier") or "")
+    claimed_facts = {}
+    garble = False
+    for field, new_val, keys in (
+            ("rent", new_rent, ("monthly_rent", "rent")),
+            ("annual_tax", new_tax, ("annual_tax", "tax"))):
+        if (field in known and new_val is not None
+                and new_val != known[field]
+                and duplicates_other(keys, new_val)):
+            claimed_facts[field] = new_val
+            garble = True
+    entry_tier = new_tier
+    if ("repair_tier" in known and new_tier
+            and new_tier != known["repair_tier"]):
+        steps = None
+        if (new_tier in TIER_ORDER
+                and known["repair_tier"] in TIER_ORDER):
+            steps = abs(TIER_ORDER.index(new_tier)
+                        - TIER_ORDER.index(known["repair_tier"]))
+        if garble:
+            claimed_facts["repair_tier"] = new_tier
+            entry_tier = known["repair_tier"]
+        elif steps is not None and steps > 1:
+            mismatch = True  # accepted as new info, flagged for review
+    if garble:
+        mismatch = True
+
     entry = {
         "date": _now(),
         "direction": direction or "outbound",
         "retell_call_id": (call.get("call_id") or payload.get("call_id")
                            or ""),
-        "rent": _as_float(ext.get("monthly_rent", ext.get("rent"))),
-        "annual_tax": _as_float(ext.get("annual_tax", ext.get("tax"))),
-        "repair_tier": ext.get("repair_tier", ""),
+        "rent": (known.get("rent") if "rent" in claimed_facts
+                 else new_rent),
+        "annual_tax": (known.get("annual_tax")
+                       if "annual_tax" in claimed_facts else new_tax),
+        "repair_tier": entry_tier,
         "sweep_notes": ext.get("sweep_notes", ""),
         "figures_quoted": {"opening": opening,
                            "ceiling_presented":
                                _as_float(ext.get("ceiling_presented")),
                            "terms_test": terms_test},
+        "figures_presented_pairs": sorted([list(p) for p in pairs]),
         "pivots_tried": ext.get("pivots_tried") or [],
         "seller_floor": _as_float(ext.get("seller_floor")),
         "outcome": ext.get("outcome", ""),
     }
+    for field, val in claimed_facts.items():
+        entry["claimed_" + field] = val
+    if deferral:
+        entry["deferral_detected"] = deferral
     if mismatch:
         # The claimed agreement is stored as the seller's POSITION,
         # never as an agreement (spec, 2026-11-20 evidence).
@@ -337,17 +552,44 @@ def apply_call_record(payload):
         if entry["seller_floor"] is None:
             entry["seller_floor"] = _as_float(ext.get("agreed_price"))
         rec["extraction_mismatch"] = True
-    rec.setdefault("calls", []).append(entry)
+    # F3: key call entries by retell_call_id — a second webhook event
+    # for the same call merges into its entry (the analyzed payload's
+    # fields win) instead of appending a duplicate.
+    call_id = entry.get("retell_call_id") or ""
+    merged = False
+    if call_id:
+        for idx, old in enumerate(rec.setdefault("calls", [])):
+            if old.get("retell_call_id") == call_id:
+                combined = dict(old)
+                for k, v in entry.items():
+                    if k == "figures_quoted" and isinstance(v, dict):
+                        fq = dict(old.get("figures_quoted") or {})
+                        for fk, fv in v.items():
+                            if fv not in (None, "", {}):
+                                fq[fk] = fv
+                        combined[k] = fq
+                    elif v not in (None, "", [], {}):
+                        combined[k] = v
+                rec["calls"][idx] = combined
+                entry = combined
+                merged = True
+                break
+    if not merged:
+        rec.setdefault("calls", []).append(entry)
 
     if ext.get("seller_name"):
         rec["seller_name"] = ext["seller_name"]
     cb = ext.get("seller_callback_number") or ext.get("best_callback_number")
-    if cb and _phone_digits(cb):
+    if cb and _phone_digits(cb) and _phone_digits(cb) not in OUR_NUMBERS:
         rec["seller_callback_number"] = "+1" + _phone_digits(cb)
     if ext.get("follow_up_window"):
         rec["follow_up_window"] = ext["follow_up_window"]
 
     outcome = str(ext.get("outcome") or "").lower()
+    if mismatch and deferral and rec.get("status") in ("new", "", None):
+        # F1(b): a deferred "agreement" parks the deal — the claim is
+        # stored as the seller's position, never as an agreement.
+        rec["status"] = "parked"
     if agreed_price is not None:
         rec["status"] = "agreed"
         rec["agreed_price"] = agreed_price
