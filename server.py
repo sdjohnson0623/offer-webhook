@@ -85,15 +85,23 @@ _SUFFIX = {"avenue": "ave", "street": "st", "drive": "dr", "road": "rd",
 _CITIES = ("detroit", "memphis", "cleveland")
 
 
+_DIRECTIONALS = {"west", "east", "north", "south"}
+
+
 def _addr_key(address):
-    """Loose match key: (house number, first street token, zip if any)."""
+    """Loose match key: (house number, first street token, zip if any).
+    Directionals (West/East/...) are never the street token: the
+    spelled-out form "2330 West Buena Vista Street" must key to the
+    same street as "2330 W Buena Vista St" — before this fix it keyed
+    to "west" and the ARV lookup missed (2026-12-02 drill)."""
     s = re.sub(r"[^a-z0-9 ]", " ", str(address or "").lower())
     toks = [_SUFFIX.get(t, t) for t in s.split()]
     nums = [t for t in toks if t.isdigit()]
     zip5 = next((t for t in toks if len(t) == 5 and t.isdigit()), "")
     house = nums[0] if nums else ""
     street = next((t for t in toks if not t.isdigit() and len(t) > 1
-                   and t not in _CITIES and t != zip5), "")
+                   and t not in _CITIES and t != zip5
+                   and t not in _DIRECTIONALS), "")
     return (house, street, zip5)
 
 
