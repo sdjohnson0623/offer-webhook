@@ -350,6 +350,42 @@ def _presented_pairs(figures):
     return pairs
 
 
+def _figure_is_total_only(transcript, price):
+    """F6: True when every agent presentation of the figure in the
+    transcript frames it as a TOTAL ("$108,072 total", "the total
+    you'd receive is $108,072") and never as a price standing on its
+    own. A seller-finance agreement recorded at a total is a
+    mislabeled price (drill #3, 2026-12-03: agreed_price stored as
+    108072, the total_received, instead of the 75259 price)."""
+    turns = _turns(transcript)
+    if not turns or price is None:
+        return False
+    ip = int(float(price))
+    digit_form = str(ip)
+    word_form = _num_words(ip).replace("-", " ")
+
+    def contexts(text):
+        norm = text.lower().replace("$", "").replace(",", "")
+        found = []
+        for form in (digit_form, word_form):
+            start = 0
+            while True:
+                i = norm.find(form, start)
+                if i < 0:
+                    break
+                found.append(norm[max(0, i - 45): i + len(form) + 45])
+                start = i + len(form)
+        return found
+
+    wins = []
+    for who, text in turns:
+        if who == "agent":
+            wins.extend(contexts(text))
+    if not wins:
+        return False
+    return all("total" in w for w in wins)
+
+
 def validate_agreement(ext, transcript=None):
     """The spec's checks — the three extraction checks plus the V9 F1
     transcript check. Returns (agreed_price, agreed_structure,
@@ -367,6 +403,13 @@ def validate_agreement(ext, transcript=None):
                  for (s, p) in presented)
     check2 = ext.get("seller_accepted") is True
     check3 = struct in REAL_STRUCTURES
+
+    # Check 5 (F6): a seller-finance "price" the transcript only ever
+    # presents as a total is a total, not a price — refuse it, however
+    # clean the rest of the claim looks.
+    if struct == "seller_finance" and transcript and price is not None \
+            and _figure_is_total_only(transcript, price):
+        return None, None, True, None
     # Check 4 (F1): the transcript must prove acceptance. No
     # transcript -> an agreement claim can never validate.
     if not transcript:
